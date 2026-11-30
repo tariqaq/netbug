@@ -4,6 +4,12 @@ An always-on Windows tool that logs network drops the second they happen, shows 
 
 It was built for a hostel connection that kept dying every few days. The cause turned out to be another device on the LAN pretending to be the router (2026-10-28, 05:34 and 15:28). Details: [incident report](REDACTED_INCIDENT_2026-10-28_ARP_SPOOFING.md), [report for the hostel](REDACTED_RCC_REPORT.md), [explainer video](video/incident-v4-redacted.mp4).
 
+## Scope and limitations
+
+netbug is a personal Windows networking project focused on connectivity faults and changes to IPv4 ARP mappings on a shared LAN. Gateway-MAC changes and conflicting ARP claims are diagnostic evidence; interpreting a cause or identifying a device owner requires additional evidence. The dated incident reports describe one observed environment.
+
+Router pinning protects this laptop's gateway mapping. The first observed MAC is a starting point for trust, so verify the router before pinning on a network that may already be affected. Administrator compromise, upstream routing faults and attacks outside ARP need separate controls. See [Router protection](#router-protection) for operational limits.
+
 ## Install
 
 1. Download `netbug.exe` from [Releases](https://github.com/tariqaq/netbug/releases/latest).
@@ -69,7 +75,9 @@ If the router is replaced, the pin goes stale and the internet stops working. Th
 
 netbug checks GitHub 2 minutes after it starts, then every 15 minutes (in minimal mode too), and installs new releases by itself. **Install \<version\> now** under the **System** tab does it at once and shows a progress bar and the current step. netbug restarts for a few seconds and the page reloads.
 
-The download must match the SHA-256 GitHub lists and be a real netbug build, or it's thrown away. The previous version is kept as `netbug.old.exe`. If an update fails, the page says why and netbug keeps running. Automatic retries wait an hour.
+The updater checks the download against the asset's SHA-256 **when GitHub supplies that digest**; a mismatch stops the update. It also checks that the file is a .NET assembly named `netbug` with at least the release's version. These checks trust this GitHub repository and its release metadata. The assembly check is a format/version check, and the hash from the same release does not protect against a compromised publisher account. Releases are not code-signed.
+
+The previous version is kept as `netbug.old.exe`. If an update fails, the page says why and netbug keeps running. Automatic retries wait an hour.
 
 ## Logs
 
@@ -81,7 +89,9 @@ Logs are in `C:\ProgramData\netbug\logs`, kept 30 days and capped at 500 MB. `ev
 | `netbug-<date>.csv` | One row every 5 s (every 1 s around outage-type failures, lag and router checks) with every reading. `dns_ms` and `tcp_ms` hold their background check's latest result. `ssid` is the Wi-Fi name from Windows' Wi-Fi API (empty without location access); `net_profile` is Windows' name for the network, on any adapter; `minimal` is 1 in minimal mode, where readings that weren't measured are empty (as are readings with no result yet) |
 | `snapshots\` | Per incident: full network state, a packet capture (`.etl`) and the ARP traffic from the 15 minutes before |
 
-**Export zip** under the **System** tab downloads one zip of everything. It isn't redacted (MACs, IPs, network names), so only send it to someone you trust.
+**Export zip** under the **System** tab downloads everything without redaction, including network identifiers and incident captures. Share it only with the intended recipient after reviewing its contents.
+
+For published text reports, `tools/redact.ps1` replaces MAC-address patterns and terms configured in a local list. Review the remaining text, screenshots, video and audio separately before sharing; a redacted filename is not a privacy guarantee. Check Git history too: adding a file to `.gitignore` or removing it from the current tree leaves earlier committed copies in history.
 
 ## Uninstall
 
@@ -90,6 +100,8 @@ Click **Uninstall** on the **System** tab (twice), or run `netbug.exe --uninstal
 ## Footprint
 
 About 1% of one CPU core at low priority, ~30–45 MB of RAM, plus ~515 MB for the `pktmon` packet capture (a fixed buffer, mostly paged out). Network use is under 1 KB/s (about 0.1 KB/s in minimal mode, which also stops `pktmon`). Disk: a few MB a day.
+
+Treat these figures as approximate, environment-dependent estimates. The [changelog](CHANGELOG.md) records validation and fixes for individual changes.
 
 ---
 

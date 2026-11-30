@@ -3,6 +3,13 @@
 All times are the user's system time: Kuala Lumpur, MYT (UTC+08:00). Newest first.
 Entries cover repo changes (with commit hash) and changes made to the machine itself.
 
+## 2026-11-30
+
+### 14:09: `62601a0` README trust and diagnostic scope
+- Clarified the IPv4 ARP observation/pinning trust boundary, incident-export privacy and the environment-dependent footprint estimates.
+- Corrected the updater description to match `tools/netbug.cs`: SHA-256 is checked when GitHub supplies a digest; the assembly name/version check is not publisher authentication.
+- Documentation only; no program behavior, release, machine state or measured result changed. Exact README content re-fetched after PR #1 merged. This tracking entry was added afterward without rewriting the published commit.
+
 ## 2026-11-23
 
 ### 07:23: `70062da` v2.0.5: update check every 15 min in minimal mode too

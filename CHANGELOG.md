@@ -3,6 +3,14 @@
 All times are the user's system time: Kuala Lumpur, MYT (UTC+08:00). Newest first.
 Entries cover repo changes (with commit hash) and changes made to the machine itself.
 
+## 2026-12-05
+
+### 02:00: `8df16db` v2.0.6: LAN dashboard without a manual firewall rule
+- `tools/netbug.cs` (`Version` `2.0.6`): at start netbug adds the inbound Windows Firewall rule for TCP 8787 (delete-then-add, all profiles, idempotent), so other devices reach the dashboard as the README says. Header comment updated.
+- `README.md`: the LAN viewer note now says netbug adds the rule.
+- **Machine:** this laptop updated to v2.0.6 at 02:00:05 through the lone-exe install path; the task runs `C:\ProgramData\netbug\netbug.exe`, the rule is enabled and the dashboard answers.
+- Release https://github.com/tariqaq/netbug/releases/tag/v2.0.6, `netbug.exe` sha256 `49c74c34d015070f83ffcbaa506699624de2fec17f52c5ee4d9dfc6635a1866c`.
+
 ## 2026-11-30
 
 ### 14:09: `62601a0` README trust and diagnostic scope

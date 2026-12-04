@@ -38,7 +38,7 @@ What the states mean:
 - **VPN shown in red**: a VPN carries your traffic, so the internet readings measure the VPN, not your ISP.
 - **"Windows network name, SSID hidden"** next to Wi-Fi: Windows 11 24H2+ hides the Wi-Fi name from apps without location access, so netbug shows the name Windows gave the network instead. Usually the same, but it can be renamed or end in " 2".
 
-Other devices on the network can open the page at `http://<laptop-ip>:8787/` (view-only except for the **Minimal** mode popover) only after you allow inbound TCP 8787 in Windows Firewall. They'd see your public IP, router MAC and process names.
+Other devices on the network can open the page at `http://<laptop-ip>:8787/` (view-only except for the **Minimal** mode popover): netbug adds the inbound Windows Firewall rule for TCP 8787 itself. They'd see your public IP, router MAC and process names.
 
 ## Minimal mode
 

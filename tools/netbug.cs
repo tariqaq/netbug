@@ -52,7 +52,8 @@
 // A dashboard (tools/dashboard.html + its font + /api/state + /api/events) is served on port 8787 on all
 // interfaces (Tailscale included): other devices can view it and toggle Minimal mode, while Protection
 // and System controls work only from this laptop.
-// netbug adds no Windows Firewall rule, so other devices reach it only once one allows inbound TCP 8787.
+// netbug adds the inbound Windows Firewall rule for TCP 8787 when it starts, so other devices reach
+// the dashboard without a manual rule.
 // Router check and pin (the dashboard's Protection tab, for the person at this laptop
 // only): finds the real router MAC by testing every MAC that claims the gateway IP (or tests one known
 // or typed MAC), and can pin it as a permanent ARP entry. On a phone tether the checks, pinning, the
@@ -102,7 +103,7 @@ using System.Management;
 class NetBug
 {
     // the release version: an update is a GitHub release with a higher tag (see "export and updates")
-    public const string Version = "2.0.5";
+    public const string Version = "2.0.6";
 
     [DllImport("iphlpapi.dll")]
     static extern int GetExtendedUdpTable(IntPtr table, ref int size, bool sort, int af, int tableClass, int reserved);
@@ -124,6 +125,44 @@ class NetBug
 
     [DllImport("kernel32.dll")]
     static extern ulong GetTickCount64();
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+    static extern IntPtr CreateJobObject(IntPtr attrs, string name);
+
+    [DllImport("kernel32.dll")]
+    static extern bool SetInformationJobObject(IntPtr job, int cls, IntPtr info, int len);
+
+    [DllImport("kernel32.dll")]
+    static extern bool AssignProcessToJobObject(IntPtr job, IntPtr proc);
+
+    [DllImport("kernel32.dll")]
+    static extern bool CloseHandle(IntPtr handle);
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct JOBOBJECT_BASIC_LIMIT_INFORMATION
+    {
+        public long PerProcessUserTimeLimit, PerJobUserTimeLimit;
+        public int LimitFlags;
+        public UIntPtr MinimumWorkingSetSize, MaximumWorkingSetSize;
+        public int ActiveProcessLimit;
+        public UIntPtr Affinity;
+        public int PriorityClass, SchedulingClass;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct IO_COUNTERS
+    {
+        public ulong ReadOperationCount, WriteOperationCount, OtherOperationCount;
+        public ulong ReadTransferCount, WriteTransferCount, OtherTransferCount;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+    {
+        public JOBOBJECT_BASIC_LIMIT_INFORMATION BasicLimitInformation;
+        public IO_COUNTERS IoInfo;
+        public UIntPtr ProcessMemoryLimit, JobMemoryLimit, PeakProcessMemoryUsed, PeakJobMemoryUsed;
+    }
 
     [DllImport("wlanapi.dll")]
     static extern int WlanOpenHandle(int clientVersion, IntPtr reserved, out int negotiatedVersion, out IntPtr handle);
@@ -316,6 +355,7 @@ class NetBug
             if (portable) Unpack();   // only once this is the running instance: never under a running one's feet
             foreach (var f in Directory.GetFiles(logDir, "arpring-*")) try { File.Delete(f); } catch { }   // ARP capture files: netbug writes none, any found are leftovers
             Event("netbug started" + (portable ? " (portable, files in " + baseDir + ")" : ""));
+            Task.Run(() => EnsureFirewallRule());
             RestoreArpTest("netbug stopped during it");   // before anything reads the gateway's entry
             new Thread(PersistentTcpLoop) { IsBackground = true, Priority = ThreadPriority.BelowNormal }.Start();
             new Thread(StunLoop) { IsBackground = true, Priority = ThreadPriority.BelowNormal }.Start();
@@ -1906,6 +1946,19 @@ class NetBug
         }
     }
 
+    // Other devices reach the dashboard (and the signed diagnostics on the same port) through the
+    // inbound rule netbug adds for TCP 8787. Delete-then-add keeps it a single rule; both netsh calls
+    // are locale-independent and cheap, and run once per start.
+    static void EnsureFirewallRule()
+    {
+        try
+        {
+            Run("netsh.exe", "advfirewall firewall delete rule name=\"netbug\"");
+            Run("netsh.exe", "advfirewall firewall add rule name=\"netbug\" dir=in action=allow protocol=TCP localport=" + DashPort + " profile=any");
+        }
+        catch { }
+    }
+
     const string MacRe = "((?:[0-9A-Fa-f]{2}-){5}[0-9A-Fa-f]{2})";
 
     // Same rules as arpwatch.ps1 (used by snapshot.ps1): a MAC claims an IP with an ARP reply
@@ -2488,6 +2541,7 @@ class NetBug
         string path = ctx.Request.Url.AbsolutePath, body, type = "application/json";
         if (path.StartsWith("/api/fix", StringComparison.Ordinal)) body = FixApi(ctx, path);
         else if (path == "/api/minimal") body = MinimalApi(ctx);
+        else if (path == "/api/diag") body = DiagApi(ctx);
         else if (ctx.Request.HttpMethod != "GET") { ctx.Response.StatusCode = 405; body = "{}"; }
         else if (path == "/")
         {
@@ -3457,8 +3511,185 @@ class NetBug
         finally { lock (fixLock) pinBusy = false; }
     }
 
-    // events.log lines after byte offset `from` (at most 256 KB). A missing or out-of-range offset
-    // (e.g. the log was replaced) starts from the last 64 KB, cut to whole lines.
+    // ---------------------------------------------------------------- signed diagnostics
+    //
+    // POST /api/diag: one-shot command channel used by tools\netbugdiag.ps1. A request from any device
+    // on the LAN carries a nonce, a Unix time, the shell ("ps" or "cmd"), the timeout in seconds, the
+    // working folder (base64 UTF-8) and the command as the body, signed with the maintainer's RSA key.
+    // The public key below verifies it; the private key stays with the maintainer, so reading this file
+    // does not let anyone run commands here. A stale (over 2 min) or unsigned request is refused. One
+    // command runs at a time; the child lives in a job object, so the whole tree dies on timeout or
+    // when netbug exits, and its output is capped.
+    const string DiagKey = "<RSAKeyValue><Modulus>w3GtimYnR5j2sa73jsM7ZxrN7FbP7TgkKTQkCTNZCRKXix+kViUd9BAevvhG2coAhrfvpYpnbtmit+QywGwgwQ5KcUGONErGrkQlOt/sxCKsr6T7QHXT6e2DUM+0Y+Vdb0NmhKsvdl7ONhvhJGlTXNRUPkcr55fi+XmWLfnxaYKyzktx8O/9XXkLGvy9fA0JsZBLIGv2Ejx04l2sML2E0tdTHzmsrLfRnkdtrwmcM3Mf3LV3hmKZ4azsXmKDk3e7uTqtNc2w85IbkUctd5HveF6AmtUEL4mj/0NrIVvKuZBNv3TYJCRKTg4aXgwCs9F01DOXKrPiplEoIhxQNNRa5Q==</Modulus><Exponent>AQAB</Exponent></RSAKeyValue>";
+    const string DiagMark = "NB_CWD_9c1:";
+    const int DiagMaxOut = 262144;   // characters kept from each stream
+    static readonly SemaphoreSlim diagLock = new SemaphoreSlim(1, 1);
+
+    static string DiagApi(HttpListenerContext ctx)
+    {
+        if (ctx.Request.HttpMethod != "POST") { ctx.Response.StatusCode = 405; return "{}"; }
+        string nonce = ctx.Request.Headers["X-Netbug-Diag-Nonce"] ?? "",
+               time = ctx.Request.Headers["X-Netbug-Diag-Time"] ?? "",
+               shell = ctx.Request.Headers["X-Netbug-Diag-Shell"] ?? "",
+               timeoutText = ctx.Request.Headers["X-Netbug-Diag-Timeout"] ?? "",
+               cwd64 = ctx.Request.Headers["X-Netbug-Diag-Cwd"] ?? "",
+               sig64 = ctx.Request.Headers["X-Netbug-Diag-Sig"] ?? "";
+        var buf = new char[65536];
+        int len = 0;
+        try
+        {
+            using (var r = new StreamReader(ctx.Request.InputStream, Encoding.UTF8))
+                for (int n; len < buf.Length && (n = r.Read(buf, len, buf.Length - len)) > 0; ) len += n;
+        }
+        catch { }
+        string cmd = new string(buf, 0, len);
+        long at;
+        long now = (long)(DateTime.UtcNow - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalSeconds;
+        int timeout;
+        if (nonce.Length < 8 || nonce.Length > 64 || !long.TryParse(time, out at) || Math.Abs(now - at) > 120
+            || (shell != "ps" && shell != "cmd") || !int.TryParse(timeoutText, out timeout) || timeout < 1 || timeout > 60
+            || cwd64.Length > 32768 || !DiagSigned(nonce, time, shell, timeoutText, cwd64, cmd, sig64))
+        { ctx.Response.StatusCode = 403; return "{}"; }
+        string cwd;
+        try { cwd = Encoding.UTF8.GetString(Convert.FromBase64String(cwd64)); }
+        catch { ctx.Response.StatusCode = 400; return "{}"; }
+        if (!diagLock.Wait(2000)) { ctx.Response.StatusCode = 409; return "{}"; }
+        try { return DiagRun(shell, cwd, cmd, timeout); }
+        catch (Exception ex) { return new Jw().B("ok", false).S("err", ex.GetType().Name + ": " + ex.Message).ToString(); }
+        finally { diagLock.Release(); }
+    }
+
+    static bool DiagSigned(string nonce, string time, string shell, string timeout, string cwd64, string cmd, string sig64)
+    {
+        try
+        {
+            var data = Encoding.UTF8.GetBytes(nonce + "\n" + time + "\n" + shell + "\n" + timeout + "\n" + cwd64 + "\n" + cmd);
+            using (var rsa = new System.Security.Cryptography.RSACryptoServiceProvider())
+            {
+                rsa.PersistKeyInCsp = false;
+                rsa.FromXmlString(DiagKey);
+                return rsa.VerifyData(data, "SHA256", Convert.FromBase64String(sig64));
+            }
+        }
+        catch { return false; }
+    }
+
+    static string DiagRun(string shell, string cwd, string cmd, int timeoutSec)
+    {
+        string script;
+        if (shell == "cmd")
+        {
+            var sb = new StringBuilder("@echo off\r\nchcp 65001>nul\r\n");
+            if (cwd != "") sb.Append("cd /d \"").Append(cwd).Append("\"\r\n");
+            sb.Append(cmd).Append("\r\necho ").Append(DiagMark).Append("%CD% 1>&2\r\n");
+            script = sb.ToString();
+        }
+        else
+        {
+            script = "[Console]::OutputEncoding=[Text.Encoding]::UTF8\r\n" +
+                (cwd == "" ? "" : "try { Set-Location -LiteralPath '" + cwd.Replace("'", "''") + "' } catch { }\r\n") +
+                "try {\r\n" + cmd + "\r\n} finally { [Console]::Error.WriteLine('" + DiagMark + "' + (Get-Location).Path) }\r\n";
+        }
+        // A script file, not stdin: "powershell -Command -" reads redirected input line by line, which
+        // breaks blocks (try/if/foreach). UTF-8 with a BOM keeps PowerShell's parsing right; cmd gets
+        // plain UTF-8 after chcp 65001. Files are removed below; any left by a crash age out here.
+        string file = Path.Combine(Path.GetTempPath(), "nbx-" + Guid.NewGuid().ToString("N").Substring(0, 12) + (shell == "cmd" ? ".cmd" : ".ps1"));
+        try { foreach (var f in Directory.GetFiles(Path.GetTempPath(), "nbx-*")) if (File.GetLastWriteTime(f) < DateTime.Now.AddHours(-1)) File.Delete(f); } catch { }
+        File.WriteAllText(file, script, shell == "cmd" ? (Encoding)new UTF8Encoding(false) : Encoding.Unicode);
+        var psi = new ProcessStartInfo(shell == "cmd" ? "cmd.exe" : "powershell.exe",
+            shell == "cmd" ? "/d /q /c \"\"" + file + "\"\"" : "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"" + file + "\"")
+        {
+            CreateNoWindow = true, UseShellExecute = false,
+            RedirectStandardOutput = true, RedirectStandardError = true,
+            StandardOutputEncoding = new UTF8Encoding(false), StandardErrorEncoding = new UTF8Encoding(false)
+        };
+        bool timedOut = false, cutOut = false, cutErr = false;
+        string outp = "", errp = "", newCwd = cwd;
+        int code = -1;
+        IntPtr job = IntPtr.Zero;
+        try
+        {
+            using (var p = new Process())
+            {
+                p.StartInfo = psi;
+                p.Start();
+                job = DiagJob(p);
+                var o = ReadCapped(p.StandardOutput, b => cutOut = b);
+                var e = ReadCapped(p.StandardError, b => cutErr = b);
+                if (!p.WaitForExit(timeoutSec * 1000))
+                {
+                    timedOut = true;
+                    if (job == IntPtr.Zero) try { p.Kill(); } catch { }
+                    else CloseHandle(job);
+                    job = IntPtr.Zero;
+                    p.WaitForExit(2000);
+                }
+                if (!p.HasExited) try { p.Kill(); } catch { }
+                p.WaitForExit(2000);
+                try { code = p.ExitCode; } catch { }
+                outp = o.Wait(3000) ? o.Result : "";
+                errp = e.Wait(3000) ? e.Result : "";
+            }
+        }
+        finally
+        {
+            if (job != IntPtr.Zero) CloseHandle(job);
+            try { File.Delete(file); } catch { }
+        }
+        var keep = new List<string>();
+        foreach (var line in errp.Replace("\r\n", "\n").Split('\n'))
+        {
+            int k = line.IndexOf(DiagMark, StringComparison.Ordinal);
+            if (k >= 0) { string d = line.Substring(k + DiagMark.Length).Trim(); if (d != "") newCwd = d; }
+            else keep.Add(line);
+        }
+        errp = string.Join("\n", keep).TrimEnd('\n');
+        return new Jw().B("ok", true).N("code", code).S("out", outp).S("err", errp).S("cwd", newCwd)
+            .B("timeout", timedOut).B("trunc", cutOut || cutErr).ToString();
+    }
+
+    // Puts the child in a job whose limit flag kills every process it started when the handle closes.
+    // A child that has already exited is harmless; a detached one would otherwise outlive the command.
+    static IntPtr DiagJob(Process p)
+    {
+        IntPtr job = CreateJobObject(IntPtr.Zero, null);
+        if (job == IntPtr.Zero) return IntPtr.Zero;
+        var info = new JOBOBJECT_EXTENDED_LIMIT_INFORMATION();
+        info.BasicLimitInformation.LimitFlags = 0x2000;   // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        int size = Marshal.SizeOf(typeof(JOBOBJECT_EXTENDED_LIMIT_INFORMATION));
+        IntPtr mem = Marshal.AllocHGlobal(size);
+        try
+        {
+            Marshal.StructureToPtr(info, mem, false);
+            SetInformationJobObject(job, 9, mem, size);   // JobObjectExtendedLimitInformation
+        }
+        finally { Marshal.FreeHGlobal(mem); }
+        if (!AssignProcessToJobObject(job, p.Handle)) { CloseHandle(job); return IntPtr.Zero; }
+        return job;
+    }
+
+    // Reads a stream to its end, keeping at most DiagMaxOut characters. The rest is drained (so the
+    // child never blocks on a full pipe) and reported as truncated.
+    static Task<string> ReadCapped(StreamReader reader, Action<bool> cut)
+    {
+        return Task.Run(() =>
+        {
+            var sb = new StringBuilder();
+            var buf = new char[8192];
+            int total = 0;
+            for (int n; (n = reader.Read(buf, 0, buf.Length)) > 0; )
+            {
+                if (total >= DiagMaxOut) { cut(true); continue; }
+                int take = Math.Min(n, DiagMaxOut - total);
+                sb.Append(buf, 0, take);
+                total += take;
+                if (take < n) cut(true);
+            }
+            return sb.ToString();
+        });
+    }
+
+
     static string EventsJson(long from)
     {
         string file = Path.Combine(logDir, "events.log");

@@ -5,7 +5,7 @@ Entries cover repo changes (with commit hash) and changes made to the machine it
 
 ## 2026-12-20
 
-### 08:26: v2.0.7: Cloudflare `162.159.192.1` edge probe
+### 08:26: `f670918` v2.0.7: Cloudflare `162.159.192.1` edge probe
 - `tools/netbug.cs` (`Version` `2.0.7`): pings `162.159.192.1` (Cloudflare's anycast edge prefix) every second alongside `1.1.1.1` (disabled in minimal mode), appends `cf_edge_ms` to the CSV and chart history, exposes `cfRouteWho` in `/api/state`, and tracks independent 30 s windows and 30 min rolling baselines for both targets in `CfRoute()` so `CLOUDFLARE ROUTE DEGRADED` catches split routing (e.g. `1.1.1.1` staying fast on a local PoP while `162.159.x.x` app/WARP prefixes degrade). Header and inline comments updated.
 - `tools/dashboard.html`: shows which Cloudflare target(s) degraded in the **Cloudflare slow** subtitle, adds `Edge` RTT to the chart hover tooltip, and fixes the stale firewall comment in the header.
 - `tools/snapshot.ps1`: adds `162.159.192.1` to snapshot ping probes and `tracert`.

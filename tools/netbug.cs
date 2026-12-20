@@ -1,6 +1,6 @@
 // netbug - lightweight always-on network health logger.
 //
-// A round starts every second: gateway, 1.1.1.1 and 8.8.8.8 pings in parallel, packet counters, and the
+// A round starts every second: gateway, 1.1.1.1, 162.159.192.1 (Cloudflare anycast edge) and 8.8.8.8 pings in parallel, packet counters, and the
 // active interface on Windows network events (every second while failing, else every 10 s). DNS (the
 // gateway, else the adapter's own DNS servers; every 2 s, a failed query retried the next second), a TCP
 // connect (every 10 s, retried every second while failing; github.com:443, and 1.1.1.1:443 when that
@@ -21,7 +21,7 @@
 // and Cloudflare usual time start over. The active interface is the non-VPN adapter Windows
 // routes 1.1.1.1 through, else a wired one, else any one with a gateway; when that route goes through a
 // VPN adapter, the internet probes measure the tunnel, not the ISP route (logged).
-// Cloudflare route check: 1.1.1.1 losing pings or running at twice its usual time (learned again on each
+// Cloudflare route check: 1.1.1.1 or 162.159.192.1 losing pings or running at twice its usual time (learned again on each
 // network) for 30 s while 8.8.8.8 is fine is logged as CLOUDFLARE ROUTE DEGRADED (Discord and other
 // Cloudflare-hosted services suffer then); it isn't an outage.
 // Writes a CSV row every 5 s, and every 1 s during (and 60 s after) a failure that can make an outage, lag
@@ -43,7 +43,7 @@
 // Minimal mode (a page switch, on by itself on a phone's USB tether or a mobile broadband adapter, kept
 // on for 60 s when the tether drops out): on the internet only a 1.1.1.1 ping every 2 s (8.8.8.8 only
 // when it fails), DNS every 60 s, the public IP every 30 min and the update check every 15 min; TCP, TLS,
-// UDP, the regular 8.8.8.8 ping, the Cloudflare route check, MAC announce, ARP capture and the automatic
+// UDP, the regular 8.8.8.8 and 162.159.192.1 pings, the Cloudflare route check, MAC announce, ARP capture and the automatic
 // router check stop. See the "minimal mode" section.
 // logs/ is kept under 30 days and 500 MB (netbug.settings is left out); events.log moves to
 // events-<time>.log at 20 MB, and those age out like the rest.
@@ -103,7 +103,7 @@ using System.Management;
 class NetBug
 {
     // the release version: an update is a GitHub release with a higher tag (see "export and updates")
-    public const string Version = "2.0.6";
+    public const string Version = "2.0.7";
 
     [DllImport("iphlpapi.dll")]
     static extern int GetExtendedUdpTable(IntPtr table, ref int size, bool sort, int af, int tableClass, int reserved);
@@ -265,20 +265,49 @@ class NetBug
     static Task<int> dnsTask, tcpTask;
     static Task<string[]> arpTask;   // { gateway MAC, ARP entry type }
 
-    // the three pings, one reused Ping each (a round waits for all three, so none is ever busy twice)
-    static readonly Ping pingGw = new Ping(), pingCf = new Ping(), pingG = new Ping();
-    static readonly IPAddress CfIp = IPAddress.Parse("1.1.1.1"), GIp = IPAddress.Parse("8.8.8.8");
+    // the four pings, one reused Ping each (a round waits for all four, so none is ever busy twice)
+    static readonly Ping pingGw = new Ping(), pingCf = new Ping(), pingCfEdge = new Ping(), pingG = new Ping();
+    static readonly IPAddress CfIp = IPAddress.Parse("1.1.1.1"), CfEdgeIp = IPAddress.Parse("162.159.192.1"), GIp = IPAddress.Parse("8.8.8.8");
 
-    // Cloudflare route check (see CfRoute)
-    static readonly int[] cfWin = new int[30], gWin = new int[30];   // the last 30 rounds
+    // Cloudflare route check (see CfRoute): tracks both 1.1.1.1 and 162.159.192.1 (Cloudflare's
+    // anycast edge prefix, which can route to a different PoP than 1.1.1.1)
+    class CfTarget
+    {
+        public readonly string Name;
+        public readonly int[] Win = new int[30];
+        public readonly int[] History = new int[1800];   // answered pings, last 30 min
+        public int HistPos, HistCount, Base = -1;
+        public double BaseAt = double.MinValue;
+        public bool BadHit;
+        public int WorstMed, WorstLoss;
+        public CfTarget(string name) { Name = name; }
+        public void Reset() { HistPos = 0; HistCount = 0; Base = -1; BaseAt = double.MinValue; BadHit = false; WorstMed = -1; WorstLoss = 0; }
+        public void Add(int pos, int ms, bool learn, double mono)
+        {
+            Win[pos] = ms;
+            if (ms >= 0 && learn)
+            {
+                History[HistPos] = ms;
+                HistPos = (HistPos + 1) % History.Length;
+                if (HistCount < History.Length) HistCount++;
+            }
+            if (learn && mono - BaseAt >= 60 && HistCount >= 60)
+            {
+                var sorted = new int[HistCount];
+                Array.Copy(History, sorted, HistCount);
+                Array.Sort(sorted);
+                Base = Math.Max(1, sorted[HistCount / 10]);
+                BaseAt = mono;
+            }
+        }
+    }
+    static readonly CfTarget[] cfTargets = { new CfTarget("1.1.1.1"), new CfTarget("162.159.192.1") };
+    static readonly int[] gWin = new int[30];   // the last 30 rounds
     static int cfWinPos, cfWinCount;
-    static readonly int[] cfHistory = new int[1800];                 // answered 1.1.1.1 pings, last 30 min
-    static int cfHistPos, cfHistCount, cfBase = -1;
-    static double cfBaseAt = double.MinValue;
     static bool cfBad;
+    static string cfBadWho = "";
     static DateTime cfBadStart, cfBadLast;
     static double cfBadStartMono, cfBadLastMono;
-    static int cfBadWorstMed, cfBadWorstLoss;
     static double cfGoodSince = double.MinValue;
 
     // UDP path check: one long-lived UDP socket (like a Discord/Valorant voice flow) sends a
@@ -308,7 +337,7 @@ class NetBug
     static readonly object memLock = new object();
 
     const long LogCapBytes = 500L * 1024 * 1024;   // hard cap for logs/, oldest snapshots then CSVs go first
-    const string CsvHeader = "time,iface,eth_link,ip,gw,gw_mac,gw_arp,gw_ms,cf_ms,g_ms,dns_ms,tcp_ms,udp_ms,udp_map,tx_pkts,rx_pkts,udp_total,udp_top,public_ip,fail,date,utc_offset,iface_type,ssid,vpn,via,net_profile,minimal";
+    const string CsvHeader = "time,iface,eth_link,ip,gw,gw_mac,gw_arp,gw_ms,cf_ms,g_ms,dns_ms,tcp_ms,udp_ms,udp_map,tx_pkts,rx_pkts,udp_total,udp_top,public_ip,fail,date,utc_offset,iface_type,ssid,vpn,via,net_profile,minimal,cf_edge_ms";
 
     static void Main(string[] args)
     {
@@ -708,7 +737,7 @@ class NetBug
     // it fails, and a ping to 8.8.8.8 to tell an outage from a Cloudflare-only miss), a DNS query every 60 s
     // (every second while failing), the public IP every 30 min and the update check every 15 min. The gateway ping
     // stays every second (it goes to the phone, not over the air). Off: the TCP connect, the persistent TLS
-    // connection, the UDP/STUN probe, the regular 8.8.8.8 ping and with it the Cloudflare route check, the
+    // connection, the UDP/STUN probe, the regular 8.8.8.8 and 162.159.192.1 pings and with them the Cloudflare route check, the
     // MAC announce, the ARP capture (pktmon is stopped, freeing its buffer), the automatic router check, and
     // a snapshot's network probes and capture. Rounds without a ping use the last answer (like the background
     // probes); the CSV leaves what wasn't measured empty, the page shows "Off".
@@ -882,8 +911,8 @@ class NetBug
                 CheckNetwork(ni, ifaceName, gw, ssid, mono, netEvAt);
                 // publish interface, IP, gateway and generation together after CheckNetwork
                 cur = new NetNow(ni, ip, gw, netGen);
-                // a new network: the Cloudflare route check learns its usual time again, so one network's
-                // 1.1.1.1 time isn't judged against another's
+                // a new network: the Cloudflare route check learns its usual times again, so one network's
+                // 1.1.1.1 and 162.159.192.1 times aren't judged against another's
                 if (netGen != lastCfGen)
                 {
                     if (cfBad && lastCfGen >= 0) Event(string.Format("Cloudflare route check restarted: the network changed (degraded since {0:HH:mm:ss})", cfBadStart));
@@ -911,15 +940,17 @@ class NetBug
                 }
 
                 // minimal mode: 1.1.1.1 every other round (every round while it fails), 8.8.8.8 only while
-                // 1.1.1.1 fails; a round without a 1.1.1.1 ping uses the last answer, -2 = 8.8.8.8 not pinged
+                // 1.1.1.1 fails, 162.159.192.1 off; a round without a 1.1.1.1 ping uses the last answer, -2 = not pinged
                 bool doCf = !minimal || lastMinCf < 0 || minTick++ % 2 == 0;
+                bool doCfEdge = !minimal;
                 bool doG = !minimal || lastMinCf < 0;
                 var pGw = gw != null ? PingAsync(pingGw, gw) : Task.FromResult(-1L);
                 var pCf = doCf ? PingAsync(pingCf, CfIp) : Task.FromResult(lastMinCf);
+                var pCfEdge = doCfEdge ? PingAsync(pingCfEdge, CfEdgeIp) : Task.FromResult(-2L);
                 var pG = doG ? PingAsync(pingG, GIp) : Task.FromResult(-2L);
                 if (tenS) UdpUsage(out udpTotal, out udpTop);
-                Task.WaitAll(pGw, pCf, pG);
-                long gwMs = pGw.Result, cfMs = pCf.Result, gMs = pG.Result;
+                Task.WaitAll(pGw, pCf, pCfEdge, pG);
+                long gwMs = pGw.Result, cfMs = pCf.Result, cfEdgeMs = pCfEdge.Result, gMs = pG.Result;
                 if (minimal && doCf && cfMs < 0 && !doG)
                 {
                     // 1.1.1.1 just started failing: 8.8.8.8 gets what is left of this second (the next rounds ask
@@ -928,7 +959,7 @@ class NetBug
                     int budget = 950 - (int)((Mono() - mono) * 1000);
                     gMs = budget >= 100 ? PingAsync(pingG, GIp, Math.Min(800, budget)).Result : -2;
                 }
-                bool cfMeasured = doCf, gMeasured = gMs != -2;
+                bool cfMeasured = doCf, cfEdgeMeasured = doCfEdge, gMeasured = gMs != -2;
                 if (minimal) lastMinCf = cfMs;
 
                 // a background probe that answers within 900 ms of the round's start is used in this round,
@@ -1001,7 +1032,7 @@ class NetBug
                 }
                 if (!minimal && tcpMs == -1) fails.Add("tcp");
                 if (udpTotal >= UdpWarnThreshold) fails.Add("udp_high");
-                if (!minimal && !checking && CfRoute(cfMs, gMs, mono)) fails.Add("cf_route");
+                if (!minimal && !checking && CfRoute(cfMs, cfEdgeMs, gMs, mono)) fails.Add("cf_route");
                 if (checking) fails.Add("router_check");
                 string failStr = string.Join("|", fails);
 
@@ -1029,7 +1060,7 @@ class NetBug
                 if (viaKey != lastViaKey && (viaKey != "" || ifaceName != ""))
                 {
                     if (viaKey != "")
-                        Event(string.Format("internet traffic goes through the VPN adapter '{0}', not the active interface '{1}': the 1.1.1.1, 8.8.8.8, TCP and UDP probes measure the tunnel, not the ISP route", viaKey, ifaceName));
+                        Event(string.Format("internet traffic goes through the VPN adapter '{0}', not the active interface '{1}': the 1.1.1.1, 162.159.192.1, 8.8.8.8, TCP and UDP probes measure the tunnel, not the ISP route", viaKey, ifaceName));
                     else if (lastViaKey != null)
                         Event(string.Format("internet traffic goes through the active interface '{0}' again (no VPN carries it)", ifaceName));
                     lastViaKey = viaKey;
@@ -1090,7 +1121,7 @@ class NetBug
                         loopStart.ToString("HH:mm:ss"), Csv(ifaceName), ethLink, ip == null ? "" : ip.ToString(), gw == null ? "" : gw.ToString(), gwMac, gwArp,
                         gwMs.ToString(), cfMeasured ? cfMs.ToString() : "", gMeasured ? gMs.ToString() : "", Ms(dnsMs), minimal ? "" : Ms(tcpMs),
                         minimal ? "" : Ms(udpMs), map, txDelta.ToString(), rxDelta.ToString(), udpTotal.ToString(), Csv(udpTop), pubShown, failStr,
-                        loopStart.ToString("yyyy-MM-dd"), loopStart.ToString("zzz"), ifType, Csv(ssid), Csv(vpn), Csv(via), Csv(prof), minimal ? "1" : "0" }));
+                        loopStart.ToString("yyyy-MM-dd"), loopStart.ToString("zzz"), ifType, Csv(ssid), Csv(vpn), Csv(via), Csv(prof), minimal ? "1" : "0", cfEdgeMeasured ? cfEdgeMs.ToString() : "" }));
                     lastRow = mono;
                 }
 
@@ -1099,7 +1130,7 @@ class NetBug
                 lock (hist)
                 {
                     // -2 = not measured (minimal mode): the page shows "Off"; NotYet (-3): "–"
-                    hist[histPos] = string.Format("[{0},{1},{2},{3},{4},{5},{6},{7}]", now, gwMs, cfMs, gMs, minimal ? -2 : udpMs, dnsMs, minimal ? -2 : tcpMs, J(failStr));
+                    hist[histPos] = string.Format("[{0},{1},{2},{3},{4},{5},{6},{7},{8}]", now, gwMs, cfMs, gMs, minimal ? -2 : udpMs, dnsMs, minimal ? -2 : tcpMs, J(failStr), minimal ? -2 : cfEdgeMs);
                     histPos = (histPos + 1) % hist.Length;
                     if (histCount < hist.Length) histCount++;
                 }
@@ -1110,7 +1141,7 @@ class NetBug
                     .S("udpMap", map).N("udpTotal", udpTotal).S("udpTop", udpTop).S("pubIp", pubShown).S("fail", failStr)
                     .N("outage", inOutage ? Unix(outageStart) : 0).N("lag", inLag ? Unix(lagStart) : 0)
                     .S("gwArp", gwArp).S("gwAlert", gwAlert).S("arpWatch", arpWatch).S("ifType", ifType).S("ssid", ssid)
-                    .S("vpn", vpn).S("via", via).B("viaVpn", viaVpn).N("cfRoute", cfBad ? Unix(cfBadStart) : 0).S("netProfile", prof)
+                    .S("vpn", vpn).S("via", via).B("viaVpn", viaVpn).N("cfRoute", cfBad ? Unix(cfBadStart) : 0).S("cfRouteWho", cfBad ? cfBadWho : "").S("netProfile", prof)
                     .B("minimal", minimal).S("minimalWhy", minimalWhy).B("minimalOn", minimalOn).B("minimalAuto", minimalAuto)
                     .ToString();
             }
@@ -1227,7 +1258,7 @@ class NetBug
             if (minNow)
             {
                 Event("minimal mode on (" + minimalWhy + "): on the internet only a 1.1.1.1 ping every 2 s, DNS every 60 s, the public IP every 30 min and the update check every 15 min; " +
-                    "TCP, TLS, UDP/STUN, the regular 8.8.8.8 ping (now only while 1.1.1.1 fails), the Cloudflare route check, the MAC announce, the ARP capture and the automatic router check are off");
+                    "TCP, TLS, UDP/STUN, the regular 8.8.8.8 and 162.159.192.1 pings (8.8.8.8 now only while 1.1.1.1 fails), the Cloudflare route check, the MAC announce, the ARP capture and the automatic router check are off");
                 minTick = 0; lastMinCf = 0;
                 if (cfBad) Event(string.Format("Cloudflare route check paused by minimal mode (degraded since {0:HH:mm:ss})", cfBadStart));
                 CfReset();
@@ -1522,77 +1553,107 @@ class NetBug
     }
 
     // Cloudflare route check, once per round. Over the last 30 rounds (~30 s), with 8.8.8.8 answering in at
-    // least 27 of them: 1.1.1.1 lost 20% or more of the pings sent while Google answered, or its median is at
-    // least twice its usual time and 5 ms more (usual = the 10th percentile of its answers over the last
-    // 30 min, refreshed every minute, learned again on every new network: see CfReset) -> CLOUDFLARE ROUTE
-    // DEGRADED. Back to normal after 60 s without that.
-    // The usual time stays frozen during a degradation, so a long one isn't learned as the new usual and
-    // cleared by itself; after 2 h degraded it learns again (CfRelearnAfter), so a route that is now slower
+    // least 27 of them: 1.1.1.1 or 162.159.192.1 (Cloudflare's anycast edge prefix) lost 20% or more of the
+    // pings sent while Google answered, or its median is at least twice its usual time and 5 ms more (usual =
+    // the 10th percentile of its answers over the last 30 min, refreshed every minute, learned again on every
+    // new network: see CfReset) -> CLOUDFLARE ROUTE DEGRADED. Back to normal after 60 s without that.
+    // The usual times stay frozen during a degradation, so a long one isn't learned as the new usual and
+    // cleared by itself; after 2 h degraded they learn again (CfRelearnAfter), so a route that is now slower
     // for good becomes the usual within about 30 min more and the alert ends.
     // Returns whether the route counts as degraded now (the round's "cf_route" fail; not an outage).
     const int CfRelearnAfter = 7200;
-    static bool CfRoute(long cfMs, long gMs, double mono)
+    static bool CfRoute(long cfMs, long cfEdgeMs, long gMs, double mono)
     {
-        cfWin[cfWinPos] = (int)cfMs; gWin[cfWinPos] = (int)gMs;
-        cfWinPos = (cfWinPos + 1) % cfWin.Length;
-        if (cfWinCount < cfWin.Length) cfWinCount++;
         bool learn = !cfBad || mono - cfBadStartMono >= CfRelearnAfter;
-        if (cfMs >= 0 && learn)
-        {
-            cfHistory[cfHistPos] = (int)cfMs;
-            cfHistPos = (cfHistPos + 1) % cfHistory.Length;
-            if (cfHistCount < cfHistory.Length) cfHistCount++;
-        }
-        if (learn && mono - cfBaseAt >= 60 && cfHistCount >= 60)
-        {
-            var sorted = new int[cfHistCount];
-            Array.Copy(cfHistory, sorted, cfHistCount);
-            Array.Sort(sorted);
-            cfBase = Math.Max(1, sorted[cfHistCount / 10]);
-            cfBaseAt = mono;
-        }
-        if (cfWinCount < cfWin.Length || cfBase < 0) return cfBad;
+        gWin[cfWinPos] = (int)gMs;
+        cfTargets[0].Add(cfWinPos, (int)cfMs, learn, mono);
+        cfTargets[1].Add(cfWinPos, (int)cfEdgeMs, learn, mono);
+        cfWinPos = (cfWinPos + 1) % gWin.Length;
+        if (cfWinCount < gWin.Length) cfWinCount++;
+        if (cfWinCount < gWin.Length) return cfBad;
 
-        int gOk = 0, cfLost = 0;
-        var cfOk = new List<int>(); var gAns = new List<int>();
-        for (int i = 0; i < cfWin.Length; i++)
+        int gOk = 0;
+        var gAns = new List<int>();
+        for (int i = 0; i < gWin.Length; i++)
+            if (gWin[i] >= 0) { gOk++; gAns.Add(gWin[i]); }
+
+        var badList = new List<CfTarget>();
+        var badMeds = new List<int>();
+        var badLosses = new List<int>();
+        if (gOk >= 27)
         {
-            if (gWin[i] < 0) continue;
-            gOk++; gAns.Add(gWin[i]);
-            if (cfWin[i] < 0) cfLost++; else cfOk.Add(cfWin[i]);
+            foreach (var t in cfTargets)
+            {
+                int lost = 0;
+                var ok = new List<int>();
+                for (int i = 0; i < gWin.Length; i++)
+                {
+                    if (gWin[i] < 0) continue;
+                    if (t.Win[i] < 0) lost++; else ok.Add(t.Win[i]);
+                }
+                int loss = lost * 100 / gOk;
+                int med = Median(ok);
+                if (loss >= 20 || (t.Base >= 0 && med >= 0 && med >= 2 * t.Base && med >= t.Base + 5))
+                {
+                    badList.Add(t); badMeds.Add(med); badLosses.Add(loss);
+                }
+            }
         }
-        int loss = gOk == 0 ? 0 : cfLost * 100 / gOk;
-        int med = Median(cfOk);
-        bool badNow = gOk >= 27 && (loss >= 20 || (med >= 0 && med >= 2 * cfBase && med >= cfBase + 5));
-        if (badNow)
+
+        if (badList.Count > 0)
         {
             cfBadLast = DateTime.Now; cfBadLastMono = mono; cfGoodSince = double.MinValue;
             if (!cfBad)
             {
-                cfBad = true; cfBadStart = DateTime.Now; cfBadStartMono = mono; cfBadWorstMed = med; cfBadWorstLoss = loss;
-                Event(string.Format("CLOUDFLARE ROUTE DEGRADED: 1.1.1.1 median {0} ms (usual {1} ms), {2}% of its pings lost over the last 30 s, while 8.8.8.8 answers ({3} ms): Discord and other Cloudflare-hosted services suffer",
-                    med < 0 ? "-" : med.ToString(), cfBase, loss, Median(gAns)));
+                cfBad = true; cfBadStart = DateTime.Now; cfBadStartMono = mono;
+                foreach (var t in cfTargets) { t.BadHit = false; t.WorstMed = -1; t.WorstLoss = 0; }
+                var parts = new List<string>();
+                for (int i = 0; i < badList.Count; i++)
+                {
+                    var t = badList[i];
+                    t.BadHit = true; t.WorstMed = badMeds[i]; t.WorstLoss = badLosses[i];
+                    parts.Add(string.Format("{0} median {1} ms (usual {2}), {3}% lost",
+                        t.Name, badMeds[i] < 0 ? "-" : badMeds[i].ToString(),
+                        t.Base < 0 ? "-" : t.Base + " ms", badLosses[i]));
+                }
+                cfBadWho = string.Join(" and ", badList.Select(t => t.Name));
+                Event(string.Format("CLOUDFLARE ROUTE DEGRADED: {0} over the last 30 s, while 8.8.8.8 answers ({1} ms): Discord and other Cloudflare-hosted services suffer",
+                    string.Join("; ", parts), Median(gAns)));
             }
-            cfBadWorstMed = Math.Max(cfBadWorstMed, med); cfBadWorstLoss = Math.Max(cfBadWorstLoss, loss);
+            else
+            {
+                for (int i = 0; i < badList.Count; i++)
+                {
+                    var t = badList[i];
+                    t.BadHit = true;
+                    t.WorstMed = Math.Max(t.WorstMed, badMeds[i]);
+                    t.WorstLoss = Math.Max(t.WorstLoss, badLosses[i]);
+                }
+                cfBadWho = string.Join(" and ", cfTargets.Where(t => t.BadHit).Select(t => t.Name));
+            }
         }
         else if (cfBad)
         {
             if (cfGoodSince == double.MinValue) cfGoodSince = mono;
             if (mono - cfGoodSince >= 60)
             {
-                cfBad = false;
-                Event(string.Format("Cloudflare route back to normal: degraded {0:HH:mm:ss}-{1:HH:mm:ss} ({2:N0} s), worst 30 s median {3} ms (usual {4} ms), worst loss {5}%",
-                    cfBadStart, cfBadLast, (cfBadLastMono - cfBadStartMono) + 1, cfBadWorstMed, cfBase, cfBadWorstLoss));
+                cfBad = false; cfBadWho = "";
+                var parts = cfTargets.Where(t => t.BadHit).Select(t => string.Format("{0} worst 30 s median {1} ms (usual {2}), worst loss {3}%",
+                    t.Name, t.WorstMed < 0 ? "-" : t.WorstMed.ToString(),
+                    t.Base < 0 ? "-" : t.Base + " ms", t.WorstLoss));
+                Event(string.Format("Cloudflare route back to normal: degraded {0:HH:mm:ss}-{1:HH:mm:ss} ({2:N0} s), {3}",
+                    cfBadStart, cfBadLast, (cfBadLastMono - cfBadStartMono) + 1, string.Join("; ", parts)));
             }
         }
         return cfBad;
     }
 
-    // Forgets the Cloudflare route check's window, usual time and a running degradation (a new network, or
+    // Forgets the Cloudflare route check's window, usual times and a running degradation (a new network, or
     // minimal mode starting, which stops feeding it). It learns again over the next minutes.
     static void CfReset()
     {
-        cfBad = false; cfWinCount = 0; cfWinPos = 0; cfHistCount = 0; cfHistPos = 0; cfBase = -1; cfBaseAt = double.MinValue;
+        cfBad = false; cfBadWho = ""; cfWinCount = 0; cfWinPos = 0;
+        foreach (var t in cfTargets) t.Reset();
         cfGoodSince = double.MinValue;
     }
 

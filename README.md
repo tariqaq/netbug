@@ -34,7 +34,7 @@ What the states mean:
 
 - **Outage**: no internet for 2 seconds or more (both test pings, DNS, TCP or UDP failing). netbug saves a snapshot of the network state. The seconds of a router check (which cuts the connection on purpose) are tagged `router_check` and never count.
 - **Lag**: the router itself answers slowly (15 ms+) or drops pings along with the internet.
-- **Cloudflare route degraded**: 1.1.1.1 is losing pings or running twice as slow as usual while Google is fine. Discord and other sites behind Cloudflare suffer, everything else works. It's your ISP's route to Cloudflare, not your network. "Usual" isn't updated while it's degraded, so a long slowdown stays flagged; after 2 hours netbug starts learning again, so a route that has become slower for good counts as usual about 30 minutes later.
+- **Cloudflare route degraded**: 1.1.1.1 or 162.159.192.1 (Cloudflare's anycast edge prefix) is losing pings or running twice as slow as usual while Google is fine. Discord and other sites behind Cloudflare suffer, everything else works (even when 1.1.1.1 itself stays fast on a local PoP). It's your ISP's route to Cloudflare, not your network. "Usual" isn't updated while it's degraded, so a long slowdown stays flagged; after 2 hours netbug starts learning again, so a route that has become slower for good counts as usual about 30 minutes later.
 - **VPN shown in red**: a VPN carries your traffic, so the internet readings measure the VPN, not your ISP.
 - **"Windows network name, SSID hidden"** next to Wi-Fi: Windows 11 24H2+ hides the Wi-Fi name from apps without location access, so netbug shows the name Windows gave the network instead. Usually the same, but it can be renamed or end in " 2".
 
@@ -45,7 +45,7 @@ Other devices on the network can open the page at `http://<laptop-ip>:8787/` (vi
 For mobile data (a phone's USB tethering, a 4G/5G modem), where extra connections hurt more than on a wired LAN. It cuts netbug's internet traffic by about 90%:
 
 - Kept: a ping to 1.1.1.1 every 2 s (Google only to confirm a failure), the phone/router ping every second (it never leaves the cable), DNS every minute (every second while it fails), the public IP every 30 min, the update check every 15 min (as in normal mode). Outages are still logged.
-- Stopped: the TCP, TLS and UDP checks, the regular Google ping and the Cloudflare route check, the ARP watch, the automatic router check, the MAC announce, and the network tests in outage snapshots (which are taken at most every 10 min). Their readings show "Off". **Check now** is off too (it listens to the ARP watch); **Test and pin** still works.
+- Stopped: the TCP, TLS and UDP checks, the regular Google and 162.159.192.1 pings and the Cloudflare route check, the ARP watch, the automatic router check, the MAC announce, and the network tests in outage snapshots (which are taken at most every 10 min). Their readings show "Off". **Check now** is off too (it listens to the ARP watch); **Test and pin** still works.
 
 It turns on by itself when the internet comes through a phone's USB tether or a mobile broadband adapter (switch **Auto on phone tether**, on by default), stays on for 60 s if the tether drops out, and turns off on any other network. On a tether, router protection is off and greyed out whatever the mode: **Check now**, **Test and pin**, **Pin router permanently**, **Auto-detect real router** and **Keep router updated** (nothing is sent). The phone is the router, nobody else is on that link, and each test cuts the connection. The switches keep their settings for other networks, and a pin made elsewhere can still be turned off. A phone's Wi-Fi hotspot looks like any Wi-Fi: use the **Minimal mode** switch in the top-right **Minimal** popover. Both switches work from any device that can open the page, and each change is logged with the device's IP.
 
@@ -128,7 +128,7 @@ Start-ScheduledTask netbug
 
 ### How it works
 
-- **Every second:** pings to the gateway, 1.1.1.1 and 8.8.8.8, plus packet counters. DNS (every 2 s; asks the gateway, else the adapter's own DNS servers), a TCP connect (every 10 s) and the router MAC (every 10 s) run in the background so a slow probe never delays a round. A failed DNS or TCP check is retried the next second. The public IP is read every 5 min.
+- **Every second:** pings to the gateway, 1.1.1.1, 162.159.192.1 and 8.8.8.8, plus packet counters. DNS (every 2 s; asks the gateway, else the adapter's own DNS servers), a TCP connect (every 10 s) and the router MAC (every 10 s) run in the background so a slow probe never delays a round. A failed DNS or TCP check is retried the next second. The public IP is read every 5 min.
 - **Always** (except in minimal mode, which stops all four and pings 1.1.1.1 every 2 s instead):
   - one TLS connection (checked every 15 s)
   - a UDP socket doing STUN every 2 s (UDP time and NAT mapping)

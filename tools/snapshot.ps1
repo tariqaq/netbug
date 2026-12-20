@@ -70,7 +70,7 @@ if ($capture) {
     "`n--- probes ---"
     "gateway $(if ($gw) { $gw } else { 'none' })"
     # ping.exe, not Test-Connection: -TimeoutSeconds doesn't exist in Windows PowerShell 5.1
-    $targets = @(); if ($gw) { $targets += $gw }; $targets += '1.1.1.1', '8.8.8.8'
+    $targets = @(); if ($gw) { $targets += $gw }; $targets += '1.1.1.1', '162.159.192.1', '8.8.8.8'
     foreach ($t in $targets) {
         $r = ping -n 3 -w 1000 $t | Select-String 'Reply from .*time'
         "ping {0}: {1}/3 ok  {2}" -f $t, @($r).Count, (($r | ForEach-Object { ($_ -replace '.*time[=<]', '' -replace ' .*', '') }) -join ' ')
@@ -89,6 +89,8 @@ if ($capture) {
 
     "`n--- tracert 1.1.1.1 ---"
     tracert -d -w 700 -h 6 1.1.1.1
+    "`n--- tracert 162.159.192.1 ---"
+    tracert -d -w 700 -h 6 162.159.192.1
     }
 
     "`n--- UDP endpoints per process ---"

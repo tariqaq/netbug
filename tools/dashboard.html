@@ -15,8 +15,8 @@
      On the laptop itself netbug fills in the token above, which enables the Protection and System
      tabs (polling /api/fix every 2 s, or every 0.5 s during an update, and streaming the full log
      export via a form post to /api/export). The page reloads itself when netbug has restarted
-     (a new start time in /api/state, or its token refused). Other devices reach the page only
-     once Windows Firewall allows inbound TCP 8787 (netbug adds no rule). -->
+     (a new start time in /api/state, or its token refused). netbug adds the inbound Windows Firewall
+     rule for TCP 8787 when it starts so other devices can reach the page. -->
 <style>
 @font-face {
   font-family: "Inter";
@@ -1017,7 +1017,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, #log:focus-visi
   const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 
   let since = 0, offset = -1, lastOk = 0, state = null, started0 = 0;
-  const hist = new Map();          // unix s -> [t, gw, cf, g, udp, dns, tcp, fail]
+  const hist = new Map();          // unix s -> [t, gw, cf, g, udp, dns, tcp, fail, cfEdge]
   let lastProblem = null;          // latest finished outage/lag from events.log
   let latestLogMsg = '', unreadAlerts = 0;
 
@@ -1142,7 +1142,8 @@ button:focus-visible, input:focus-visible, select:focus-visible, #log:focus-visi
     } else if (s.cfRoute) {
       st = 'lag';
       head = 'Cloudflare slow';
-      sub = '1.1.1.1 is losing pings or running at twice its usual time while Google is fine · Ongoing for ' + dur(state.now - s.cfRoute) + '.';
+      const who = s.cfRouteWho || 'Cloudflare';
+      sub = who + (who.includes(' and ') ? ' are ' : ' is ') + 'losing pings or running at twice usual time while Google is fine · Ongoing for ' + dur(state.now - s.cfRoute) + '.';
     } else {
       sub = /(^|\|)router_check(\||$)/.test(s.fail) ? 'A router check is running: the connection drops for a few seconds on purpose.'
           : s.fail ? 'One-off miss this second: ' + failText(s.fail) + '.'
@@ -1412,6 +1413,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, #log:focus-visi
           '<div class="ft-row">' +
           '<span>GW ' + fmt(nearest[1]) + '</span>' +
           '<span>CF ' + fmt(nearest[2]) + '</span>' +
+          (nearest.length > 8 ? '<span>Edge ' + fmt(nearest[8]) + '</span>' : '') +
           '<span>G ' + fmt(nearest[3]) + '</span>' +
           '<span>UDP ' + fmt(nearest[4]) + '</span>' +
           '<span>DNS ' + fmt(nearest[5]) + '</span>' +
